@@ -1,0 +1,396 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Models\Products;
+use App\Models\QueueParallelStage;
+use App\Models\Stage_log;
+use App\Models\StageLogPause;
+use Carbon\Carbon;
+use Carbon\CarbonInterface;
+use Illuminate\Support\Collection;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+
+class ProductionDashboardController extends Controller
+{
+    public function authenticateBadge(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        if (! $user) {
+            return response()->json([
+                'message' => 'Usuário não autenticado.',
+            ], 401);
+        }
+
+        $payload = $request->validate([
+            'barcode' => ['required', 'string', 'size:8', 'alpha_num'],
+        ]);
+
+        if (! $user->status) {
+            return response()->json([
+                'authenticated' => false,
+                'message' => 'Usuário desativado.',
+            ], 403);
+        }
+
+        if (strcasecmp((string) $user->barcode, $payload['barcode']) !== 0) {
+            return response()->json([
+                'authenticated' => false,
+                'message' => 'Crachá inválido.',
+            ], 401);
+        }
+
+        $stages = $user->stages()
+            ->select('stages.id', 'stages.stage_key', 'stages.stage_name')
+            ->orderBy('stages.id')
+            ->get();
+
+        if ($stages->isEmpty()) {
+            return response()->json([
+                'authenticated' => false,
+                'message' => 'Operador não possui etapa vinculada.',
+            ], 403);
+        }
+
+        $firstStage = $stages->first();
+
+        return response()->json([
+            'authenticated' => true,
+            'message' => 'Autenticado',
+            'operator' => [
+                'userId' => (int) $user->id,
+                'userName' => (string) $user->name,
+                'userLogin' => (string) $user->login,
+                'stageId' => (int) $firstStage->id,
+                'stageKey' => (string) $firstStage->stage_key,
+                'stageName' => (string) $firstStage->stage_name,
+            ],
+        ]);
+    }
+
+    public function index(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        if (! $user) {
+            return response()->json([
+                'message' => 'Usuário não autenticado.',
+            ], 401);
+        }
+
+        $stages = $user->stages()
+            ->select('stages.id', 'stages.stage_key', 'stages.stage_name')
+            ->orderBy('stages.id')
+            ->get();
+
+        if ($stages->isEmpty()) {
+            return response()->json([
+                'message' => 'Operador não possui etapa vinculada.',
+            ], 403);
+        }
+
+        $requestedStageId = $request->integer('stage_id');
+        $requestedStageKey = $request->get('stage_key');
+
+        $selectedStage = null;
+
+        if (! empty($requestedStageId)) {
+            $selectedStage = $stages->firstWhere('id', $requestedStageId);
+        } elseif (! empty($requestedStageKey)) {
+            $selectedStage = $stages->firstWhere('stage_key', $requestedStageKey);
+        }
+
+        if (! $selectedStage) {
+            $selectedStage = $stages->first();
+        }
+
+        $rawItems = Products::query()
+            ->join('orders', 'orders.order_id', '=', 'products.order_id')
+            ->join('stage_queue_stages as selected_stage_queue', function ($join) use ($selectedStage) {
+                $join->on('selected_stage_queue.stage_queue_id', '=', 'products.stage_queue_id')
+                    ->where('selected_stage_queue.active', true)
+                    ->where('selected_stage_queue.stage_id', '=', $selectedStage->id);
+            })
+            ->leftJoin('stage_queue_stages as current_stage_queue', function ($join) {
+                $join->on('current_stage_queue.stage_queue_id', '=', 'products.stage_queue_id')
+                    ->on('current_stage_queue.stage_id', '=', 'products.current_stage_id')
+                    ->where('current_stage_queue.active', true);
+            })
+            ->leftJoin('stages', 'stages.id', '=', 'products.current_stage_id')
+            ->leftJoin('stage_queues', 'stage_queues.id', '=', 'products.stage_queue_id')
+            ->where('products.product_status', '!=', 'done')
+            ->where('orders.order_status', 'in_progress')
+            ->orderBy('products.created_at')
+            ->select([
+                'products.id',
+                'products.order_id',
+                'products.product_notes',
+                'products.current_stage_id',
+                'products.stage_queue_id',
+                'orders.order_sequence',
+                'orders.order_notes',
+                'orders.client_name',
+                'products.product_description',
+                'products.product_barcode',
+                'stages.stage_key',
+                'stages.stage_name',
+                'stage_queues.queue_name',
+                'products.product_status',
+                'products.created_at',
+                'products.updated_at',
+                'current_stage_queue.stage_order as current_stage_order',
+            ])
+            ->get();
+
+        $queueIds = $rawItems
+            ->pluck('stage_queue_id')
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+
+        $parallelRowsByQueue = QueueParallelStage::query()
+            ->whereIn('stage_queue_id', $queueIds)
+            ->where('active', true)
+            ->get()
+            ->groupBy('stage_queue_id');
+
+        $stageLogsForSelectedStage = Stage_log::query()
+            ->whereIn('product_id', $rawItems->pluck('id')->all())
+            ->where('stage_id', $selectedStage->id)
+            ->orderByDesc('id')
+            ->with(['pauses' => fn ($query) => $query->orderBy('id')])
+            ->get([
+                'id',
+                'product_id',
+                'stage_id',
+                'started_at',
+                'stopped_at',
+                'created_at',
+                'updated_at',
+            ]);
+
+        $openStageLogsByProduct = $stageLogsForSelectedStage
+            ->filter(fn ($log) => is_null($log->stopped_at))
+            ->groupBy(fn ($log) => (int) $log->product_id)
+            ->map(fn ($logs) => $logs->first());
+
+        $completedStageLogsByProduct = $stageLogsForSelectedStage
+            ->filter(fn ($log) => ! is_null($log->stopped_at))
+            ->groupBy(fn ($log) => (int) $log->product_id)
+            ->map(fn ($logs) => $logs->first());
+
+        $completedProductIdsForSelectedStage = $completedStageLogsByProduct
+            ->keys()
+            ->map(fn ($id) => (int) $id)
+            ->flip();
+
+        $items = $rawItems
+            ->filter(function ($item) use ($selectedStage, $parallelRowsByQueue, $openStageLogsByProduct, $completedProductIdsForSelectedStage) {
+                $productId = (int) $item->id;
+
+                if (isset($completedProductIdsForSelectedStage[$productId])) {
+                    return false;
+                }
+
+                // Em andamento nesta etapa selecionada deve aparecer sempre.
+                if ($openStageLogsByProduct->has($productId)) {
+                    return true;
+                }
+
+                // Caso a etapa atual do produto seja a etapa selecionada.
+                if ((int) $item->current_stage_id === (int) $selectedStage->id) {
+                    return true;
+                }
+
+                if ((int) $item->current_stage_id === 0 || empty($item->current_stage_order)) {
+                    return false;
+                }
+
+                $queueParallelRows = $parallelRowsByQueue->get((int) $item->stage_queue_id, collect());
+                if ($queueParallelRows->isEmpty()) {
+                    return false;
+                }
+
+                $selectedStageParallelRule = $queueParallelRows
+                    ->firstWhere('stage_id', (int) $selectedStage->id);
+
+                if (! $selectedStageParallelRule) {
+                    return false;
+                }
+
+                $currentOrder = (int) $item->current_stage_order;
+                $parallelEndOrder = (int) $selectedStageParallelRule->parallel_end_order;
+
+                // Em paralelo: exibe "em espera" (antes de iniciar) e também durante a janela paralela.
+                return $currentOrder <= $parallelEndOrder;
+            })
+            ->map(function ($item) use ($selectedStage, $openStageLogsByProduct, $completedStageLogsByProduct) {
+                $openStageLog = $openStageLogsByProduct->get((int) $item->id);
+                $completedStageLog = $completedStageLogsByProduct->get((int) $item->id);
+
+                $stageStatus = 'pending';
+                $startedAt = null;
+                $finishedAt = null;
+                $timing = null;
+                $currentPauseStartedAt = null;
+                $pauses = [];
+                $currentStageLogPayload = null;
+
+                if ($completedStageLog) {
+                    $stageStatus = 'done';
+                    $startedAt = $this->toIsoString($completedStageLog->started_at)
+                        ?? $this->toIsoString($completedStageLog->created_at);
+                    $finishedAt = $this->toIsoString($completedStageLog->stopped_at)
+                        ?? $this->toIsoString($completedStageLog->updated_at);
+                } elseif ($openStageLog) {
+                    $startedAt = $this->toIsoString($openStageLog->started_at)
+                        ?? $this->toIsoString($openStageLog->created_at);
+
+                    $timing = $this->buildStageLogTimingPayload($openStageLog);
+                    $currentPauseStartedAt = $timing['current_pause_started_at'] ?? null;
+                    $pauses = $this->buildPausesPayload($openStageLog);
+                    $currentStageLogPayload = [
+                        'id' => (int) $openStageLog->id,
+                        'stage_id' => (int) $openStageLog->stage_id,
+                        'started_at' => $this->toIsoString($openStageLog->started_at),
+                        'stopped_at' => $this->toIsoString($openStageLog->stopped_at),
+                        'timing' => $timing,
+                    ];
+
+                    $stageStatus = ! empty($timing['is_paused']) ? 'paused' : 'in_progress';
+                }
+
+                $isCurrentSelectedStage = (int) $item->current_stage_id === (int) $selectedStage->id;
+                $displayStageKey = $isCurrentSelectedStage ? (string) $item->stage_key : (string) $selectedStage->stage_key;
+                $displayStageName = $isCurrentSelectedStage ? (string) $item->stage_name : (string) $selectedStage->stage_name;
+
+                return [
+                    'id' => (int) $item->id,
+                    'orderId' => (int) $item->order_id,
+                    'order_id' => (int) $item->order_id,
+                    'orderSequence' => (int) $item->order_sequence,
+                    'order_sequence' => (int) $item->order_sequence,
+                    'clientName' => (string) $item->client_name,
+                    'productDescription' => (string) $item->product_description,
+                    'product_description' => (string) $item->product_description,
+                    'order_notes' => $item->order_notes,
+                    'orderNotes' => $item->order_notes,
+                    'product_notes' => $item->product_notes,
+                    'productNotes' => $item->product_notes,
+                    'product_barcode' => $item->product_barcode,
+                    'productBarcode' => (string) $item->product_barcode,
+                    'stageKey' => $displayStageKey,
+                    'stageName' => $displayStageName,
+                    'queueName' => $item->queue_name,
+                    'status' => $stageStatus,
+                    'timing' => $timing,
+                    'current_pause_started_at' => $currentPauseStartedAt,
+                    'pauses' => $pauses,
+                    'current_stage_log' => $currentStageLogPayload,
+                    'createdAt' => $this->toIsoString($item->created_at),
+                    'updatedAt' => $this->toIsoString($item->updated_at),
+                    'startedAt' => $startedAt,
+                    'finishedAt' => $finishedAt,
+                ];
+            })
+            ->values();
+
+        return response()->json([
+            'operator' => [
+                'userId' => (int) $user->id,
+                'userName' => (string) $user->name,
+                'userLogin' => (string) $user->login,
+                'stageKey' => (string) $selectedStage->stage_key,
+                'stageName' => (string) $selectedStage->stage_name,
+            ],
+            'items' => $items,
+        ]);
+    }
+
+    private function toIsoString(mixed $value): ?string
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+
+        if ($value instanceof CarbonInterface) {
+            return $value->toISOString();
+        }
+
+        try {
+            return Carbon::parse((string) $value)->toISOString();
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function buildStageLogTimingPayload(Stage_log $stageLog): array
+    {
+        $endedAt = $stageLog->stopped_at ?? now();
+        $elapsedSeconds = max(0, $stageLog->started_at?->diffInSeconds($endedAt) ?? 0);
+        $pauses = $stageLog->relationLoaded('pauses')
+            ? $stageLog->pauses
+            : $stageLog->pauses()->orderBy('id')->get();
+
+        $currentOpenPause = $pauses
+            ->whereNull('resumed_at')
+            ->sortByDesc('id')
+            ->first();
+
+        $pausedSeconds = $this->calculatePausedSecondsForStageLog($pauses, $endedAt);
+        $productiveSeconds = max(0, $elapsedSeconds - $pausedSeconds);
+
+        return [
+            'stage_log_id' => (int) $stageLog->id,
+            'started_at' => $this->toIsoString($stageLog->started_at),
+            'ended_at' => $this->toIsoString($stageLog->stopped_at),
+            'elapsed_seconds' => $elapsedSeconds,
+            'paused_seconds' => $pausedSeconds,
+            'productive_seconds' => $productiveSeconds,
+            'is_paused' => ! is_null($currentOpenPause),
+            'current_pause_reason' => $currentOpenPause?->reason,
+            'current_pause_started_at' => $this->toIsoString($currentOpenPause?->paused_at),
+        ];
+    }
+
+    private function calculatePausedSecondsForStageLog(Collection $pauses, CarbonInterface $until): int
+    {
+        return (int) $pauses->sum(function (StageLogPause $pause) use ($until) {
+            if (! $pause->paused_at) {
+                return 0;
+            }
+
+            $pauseEnd = $pause->resumed_at ?? $until;
+            if ($pauseEnd->lessThanOrEqualTo($pause->paused_at)) {
+                return 0;
+            }
+
+            return $pause->paused_at->diffInSeconds($pauseEnd);
+        });
+    }
+
+    private function buildPausesPayload(Stage_log $stageLog): array
+    {
+        $pauses = $stageLog->relationLoaded('pauses')
+            ? $stageLog->pauses
+            : $stageLog->pauses()->orderBy('id')->get();
+
+        return $pauses
+            ->map(fn (StageLogPause $pause) => [
+                'id' => (int) $pause->id,
+                'reason' => $pause->reason,
+                'paused_at' => $this->toIsoString($pause->paused_at),
+                'resumed_at' => $this->toIsoString($pause->resumed_at),
+                'ended_at' => $this->toIsoString($pause->resumed_at),
+                'is_open' => is_null($pause->resumed_at),
+            ])
+            ->values()
+            ->all();
+    }
+}
+
