@@ -1,0 +1,74 @@
+name: Backend CI/CD
+
+on:
+  push:
+      branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, xml, curl, zip, sqlite3, pdo_sqlite, bcmath
+          tools: composer:v2
+          coverage: none
+      - name: Instalar, validar e empacotar
+        run: bash scripts/ci.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-artifact
+          path: build/backend.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: ci
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type == 'branch' && github.ref_name == (vars.DEPLOY_BRANCH || github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: backend-production
+      cancel-in-progress: false
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+      DEPLOY_HEALTHCHECK_URL: ${{ vars.DEPLOY_HEALTHCHECK_URL }}
+      DEPLOY_BACKUP_KEEP: ${{ vars.DEPLOY_BACKUP_KEEP }}
+      DEPLOY_PHP_BIN: ${{ vars.DEPLOY_PHP_BIN }}
+      DEPLOY_RUN_MIGRATIONS: ${{ vars.DEPLOY_RUN_MIGRATIONS }}
+      DEPLOY_RESTART_QUEUE: ${{ vars.DEPLOY_RESTART_QUEUE }}
+      DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Conferir se esta ainda é a revisão atual da branch
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$latest" == "$GITHUB_SHA" ]]; then echo 'publish=true' >> "$GITHUB_OUTPUT"; else echo 'publish=false' >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-artifact
+          path: build
+      - name: Publicar por SSH
+        if: steps.latest.outputs.publish == 'true'
+        run: bash scripts/deploy.sh backend build/backend.tar.gz
