@@ -1,0 +1,251 @@
+<?php
+
+use App\Http\Controllers\Api\V1\DashboardController;
+use App\Http\Controllers\Api\V1\ElectronPrintQueueController;
+use App\Http\Controllers\Api\V1\FactoryPanelController;
+use App\Http\Controllers\Api\V1\LabelController;
+use App\Http\Controllers\Api\V1\LogsController;
+use App\Http\Controllers\Api\V1\OrdersController;
+use App\Http\Controllers\Api\V1\ProductController;
+use App\Http\Controllers\Api\V1\ProductionChangeAlertController;
+use App\Http\Controllers\Api\V1\ProductionDashboardController;
+use App\Http\Controllers\Api\V1\ProductionOrderAlertController;
+use App\Http\Controllers\Api\V1\ProductSupplyCompositionController;
+use App\Http\Controllers\Api\V1\ProdutosVhsysController;
+use App\Http\Controllers\Api\V1\StageChecklistItemController;
+use App\Http\Controllers\Api\V1\StageChecklistSubmissionController;
+use App\Http\Controllers\Api\V1\StageController;
+use App\Http\Controllers\Api\V1\StageQueueController;
+use App\Http\Controllers\Api\V1\StageQueueParallelStageController;
+use App\Http\Controllers\Api\V1\StageQueueStageController;
+use App\Http\Controllers\Api\V1\StockController;
+use App\Http\Controllers\Api\V1\StockOrderController;
+use App\Http\Controllers\Api\V1\SupplyEntryController;
+use App\Http\Controllers\Api\V1\SupplyManufacturingController;
+use App\Http\Controllers\Api\V1\SupportWidgetController;
+use App\Http\Controllers\Api\V1\UsersController;
+use App\Http\Controllers\Api\V1\UserStageController;
+use App\Http\Controllers\Api\V1\VariationController;
+use App\Http\Controllers\Api\V1\OperatorAdminNotificationController;
+use App\Http\Controllers\AuthController;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::group([], function () {
+
+    /*
+    |--------------------------------------------------------------------------
+    | PÚBLICAS (sem auth)
+    |--------------------------------------------------------------------------
+    */
+    Route::post('/login', [AuthController::class, 'login']);
+    Route::post('/operator-pin-login', [AuthController::class, 'operatorPinLogin']);
+    Route::get('/support-users', [SupportWidgetController::class, 'users']);
+
+    Route::get('/electron/print-queue/labels', [ElectronPrintQueueController::class, 'labels']);
+    Route::post('/electron/print-queue/labels/{itemId}/mark-printed', [ElectronPrintQueueController::class, 'markPrinted']);
+    Route::post('/electron/print-queue/labels/{itemId}/reprint', [ElectronPrintQueueController::class, 'reprint']);
+
+    // Orders
+    Route::get('/orders', [OrdersController::class, 'index']);
+
+    // production
+    Route::post('/production/products/start', [ProductController::class, 'start']);
+    Route::post('/production/products/stop', [ProductController::class, 'stop']);
+    Route::post('/production/products/pause', [ProductController::class, 'pause']);
+    Route::post('/production/products/resume', [ProductController::class, 'resume']);
+    Route::post('/production/products/return-previous', [ProductController::class, 'returnToPreviousStage']);
+    Route::post('/production/operator/pause-all', [ProductController::class, 'pauseAll']);
+    Route::post('/production/operator/resume-all', [ProductController::class, 'resumeAll']);
+
+    // Stages
+    Route::apiResource('stages', StageController::class);
+
+    // products
+    Route::get('/produtos-vhsys', [ProdutosVhsysController::class, 'index']);
+    Route::patch('/products/{productId}/update-stage-queue', [ProductController::class, 'updateProductStageQueue']);
+    Route::get('/products/{productId}/queue-sequence', [ProductController::class, 'queueSequence']);
+    Route::put('/products/{productId}/queue-sequence', [ProductController::class, 'updateQueueSequence']);
+
+    // Queues
+    Route::apiResource('stage-queues', StageQueueController::class)->except(['destroy']);
+
+    // Stages dentro da fila
+    Route::get('stage-queues/{stageQueue}/stages', [StageQueueStageController::class, 'index']);
+    Route::post('stage-queues/{stageQueue}/stages', [StageQueueStageController::class, 'store']);
+    Route::put('stage-queues/{stageQueue}/stages/reorder', [StageQueueStageController::class, 'reorder']);
+    Route::delete('stage-queues/{stageQueue}/stages/{stageId}', [StageQueueStageController::class, 'destroy']);
+    Route::get('stage-queues/{stageQueue}/parallel-stages', [StageQueueParallelStageController::class, 'index']);
+    Route::put('stage-queues/{stageQueue}/parallel-stages', [StageQueueParallelStageController::class, 'store']);
+
+    // Stages do usuário
+    Route::get('users/{user}/stages', [UserStageController::class, 'index']);
+    Route::post('users/{user}/stages', [UserStageController::class, 'store']);
+    Route::delete('users/{user}/stages/{stageId}', [UserStageController::class, 'destroy']);
+
+    /*
+
+    |--------------------------------------------------------------------------
+    | PROTEGIDAS (auth:sanctum)
+    |--------------------------------------------------------------------------
+    */
+    Route::middleware('auth:sanctum')->group(function () {
+
+        // Acessível a QUALQUER usuário logado
+
+        Route::post('/logout', [AuthController::class, 'logout']);
+        Route::post('/logout-all', [AuthController::class, 'logoutAll']);
+        Route::get('/me', [AuthController::class, 'me']);
+        Route::get('/support-widget/identity', [SupportWidgetController::class, 'identity']);
+
+        Route::middleware('role:admin,operator')->prefix('stock')->group(function () {
+            Route::get('/access', [StockController::class, 'access']);
+            Route::get('/dashboard', [StockController::class, 'dashboard']);
+            Route::get('/items', [StockController::class, 'items']);
+            Route::get('/supply-categories', [StockController::class, 'categories']);
+            Route::get('/supply-subcategories', [StockController::class, 'subcategories']);
+            Route::get('/supplies', [StockController::class, 'supplies']);
+            Route::get('/supplies/{supply}/variations', [VariationController::class, 'supplyIndex']);
+            Route::post('/supplies/{supply}/variations', [VariationController::class, 'supplyStore'])->middleware('stock.manage');
+            Route::post('/supplies/{supply}/variations/{variation}', [VariationController::class, 'supplyUpdate'])->middleware('stock.manage');
+            Route::get('/movements', [StockController::class, 'movements']);
+            Route::get('/favorites', [StockController::class, 'favorites']);
+            Route::post('/favorites/toggle', [StockController::class, 'toggleFavorite']);
+
+            Route::post('/supply-categories', [StockController::class, 'storeCategory']);
+            Route::match(['put', 'patch'], '/supply-categories/{category}', [StockController::class, 'updateCategory']);
+            Route::post('/supply-subcategories', [StockController::class, 'storeSubcategory']);
+            Route::match(['put', 'patch'], '/supply-subcategories/{subcategory}', [StockController::class, 'updateSubcategory']);
+            Route::post('/supplies', [StockController::class, 'storeSupply']);
+            Route::post('/supplies/{supply}', [StockController::class, 'updateSupply']);
+            Route::match(['put', 'patch'], '/supplies/{supply}', [StockController::class, 'updateSupply']);
+            Route::post('/supplies/{supply}/entries', [SupplyEntryController::class, 'store']);
+            Route::get('/supplies/{supply}/composition', [SupplyManufacturingController::class, 'composition']);
+            Route::put('/supplies/{supply}/composition', [SupplyManufacturingController::class, 'updateComposition']);
+            Route::post('/supplies/{supply}/manufacture', [SupplyManufacturingController::class, 'manufacture']);
+            Route::get('/stock-orders', [StockOrderController::class, 'index']);
+            Route::post('/stock-orders', [StockOrderController::class, 'store']);
+            Route::post('/stock-product-orders', [StockOrderController::class, 'storeProduct'])->middleware('stock.manage');
+            Route::post('/movements', [StockController::class, 'storeMovement']);
+        });
+
+        Route::middleware('role:admin,painel')->group(function () {
+            Route::get('/factory-panel/items', [FactoryPanelController::class, 'items']);
+            Route::get('/factory-panel/orders', [FactoryPanelController::class, 'orders']);
+            Route::get('/factory-panel/announcement', [FactoryPanelController::class, 'showAnnouncement']);
+        });
+
+        Route::middleware(['role:admin,operator', 'stock.manage'])->group(function () {
+            Route::get('/stock/trash', [StockController::class, 'trash']);
+            Route::post('/stock/trash/{type}/{id}/restore', [StockController::class, 'restoreTrashItem']);
+            Route::delete('/stock/supplies/{supply}', [StockController::class, 'destroySupply']);
+        });
+
+        Route::middleware('role:admin,operator,painel')->group(function () {
+            Route::get('/production/order-alerts', [ProductionOrderAlertController::class, 'index']);
+            Route::get('/production/change-alerts', [ProductionChangeAlertController::class, 'index']);
+        });
+
+        Route::middleware('role:admin,operator')->group(function () {
+
+            Route::get('/notifications', [OperatorAdminNotificationController::class, 'index']);
+            Route::get('/notifications/admins', [OperatorAdminNotificationController::class, 'admins']);
+            Route::post('/notifications', [OperatorAdminNotificationController::class, 'store']);
+            Route::get('/notifications/pending', [OperatorAdminNotificationController::class, 'pending']);
+            Route::post('/notifications/{notification}/acknowledge', [OperatorAdminNotificationController::class, 'acknowledge'])
+                ->middleware('role:admin');
+
+            // production
+            Route::get('/production/dashboard', [ProductionDashboardController::class, 'index']);
+            Route::get('/production/orders-summary', [FactoryPanelController::class, 'operatorOrders']);
+            Route::post('/production/order-alerts/acknowledge', [ProductionOrderAlertController::class, 'acknowledge']);
+            Route::post('/production/change-alerts/acknowledge', [ProductionChangeAlertController::class, 'acknowledge']);
+            Route::get('/dashboard/production', [DashboardController::class, 'production']);
+            Route::post('/production/authenticate-badge', [ProductionDashboardController::class, 'authenticateBadge']);
+            Route::post('/production/products/start', [ProductController::class, 'start']);
+            Route::post('/production/products/stop', [ProductController::class, 'stop']);
+            Route::post('/production/products/pause', [ProductController::class, 'pause']);
+            Route::post('/production/products/resume', [ProductController::class, 'resume']);
+            Route::post('/production/products/return-previous', [ProductController::class, 'returnToPreviousStage']);
+            Route::post('/production/operator/pause-all', [ProductController::class, 'pauseAll']);
+            Route::post('/production/operator/resume-all', [ProductController::class, 'resumeAll']);
+
+            Route::prefix('logs')->group(function () {
+                Route::post('/', [LogsController::class, 'store']);
+            });
+
+            Route::get('/users/{id}', [UsersController::class, 'show']);
+            Route::match(['put', 'patch'], '/users/{id}', [UsersController::class, 'update']);
+        });
+
+        Route::middleware('role:admin')->group(function () {
+            Route::post('/produtos-vhsys', [ProdutosVhsysController::class, 'store']);
+            Route::post('/produtos-vhsys/sincronizar', [ProdutosVhsysController::class, 'sincronizar']);
+            Route::post('/produtos-vhsys/{produto}/convert-to-supply', [ProdutosVhsysController::class, 'convertToSupply']);
+            Route::get('/produtos-vhsys/{produto}', [ProdutosVhsysController::class, 'show']);
+            Route::put('/produtos-vhsys/{produto}', [ProdutosVhsysController::class, 'update']);
+            Route::delete('/produtos-vhsys/{produto}', [ProdutosVhsysController::class, 'destroy']);
+            Route::post('/produtos-vhsys/{produto}/sincronizar', [ProdutosVhsysController::class, 'sincronizarProduto']);
+            Route::get('/produtos-vhsys/{produto}/insumos', [ProductSupplyCompositionController::class, 'index']);
+            Route::put('/produtos-vhsys/{produto}/insumos', [ProductSupplyCompositionController::class, 'update']);
+            Route::post('/produtos-vhsys/{produto}/insumos/clone', [ProductSupplyCompositionController::class, 'clone']);
+            Route::get('/produtos-vhsys/{produto}/variations', [VariationController::class, 'productIndex']);
+            Route::post('/produtos-vhsys/{produto}/variations', [VariationController::class, 'productStore']);
+            Route::post('/produtos-vhsys/{produto}/variations/{variation}', [VariationController::class, 'productUpdate']);
+            Route::post('/produtos-vhsys/{produto}/variations/{variation}/clone', [VariationController::class, 'productClone']);
+            Route::post('/produtos-vhsys/{produto}/variations/{variation}/composition/clone', [VariationController::class, 'cloneComposition']);
+            Route::patch('/orders/{orderId}/update-notes', [OrdersController::class, 'updateOrderNotes']);
+            Route::patch('/orders/{orderId}/priority', [OrdersController::class, 'updatePriority']);
+            Route::patch('/products/{productId}/update-notes', [ProductController::class, 'updateProductNotes']);
+            Route::delete('/stage-queues/{stageQueue}', [StageQueueController::class, 'destroy']);
+            Route::get('/orders/{orderId}/production-stock-assessment', [OrdersController::class, 'productionStockAssessment']);
+            Route::patch('/orders/{orderId}/start-production', [OrdersController::class, 'startProduction']);
+            Route::put('/stock/access', [StockController::class, 'updateAccess']);
+            Route::put('/factory-panel/announcement', [FactoryPanelController::class, 'updateAnnouncement']);
+            Route::get('/dashboard/production-output', [DashboardController::class, 'productionOutput']);
+            Route::get('/admin/stage-logs/{stageLog}/checklist', [StageChecklistSubmissionController::class, 'show']);
+            Route::post('/stages/{stage}/checklist-items', [StageChecklistItemController::class, 'store']);
+            Route::patch('/stages/{stage}/checklist-items/{checklistItem}/check', [StageChecklistItemController::class, 'updateCheck']);
+            Route::delete('/stages/{stage}/checklist-items/{checklistItem}', [StageChecklistItemController::class, 'destroy']);
+
+            Route::post('/orders/sync-vhsys', [OrdersController::class, 'syncLatestExternalOrders']);
+            Route::post('/orders/{orderId}/refresh-vhsys', [OrdersController::class, 'refreshFromVhsys']);
+            Route::post('/orders/{orderId}/refresh-vhsys/preview', [OrdersController::class, 'previewVhsysNewItems']);
+            Route::post('/orders/{orderId}/refresh-vhsys/add-items', [OrdersController::class, 'addVhsysNewItems']);
+
+            Route::get('/labels/production', [LabelController::class, 'production']);
+            Route::post('/labels/print-events', [LabelController::class, 'storePrintEvents']);
+            Route::post('/admin/orders/{orderId}/cancel', [OrdersController::class, 'cancel']);
+            Route::patch('/orders/{orderId}/invoice-issued', [OrdersController::class, 'updateInvoiceIssued']);
+            Route::patch('/orders/{orderId}/admin-pause', [OrdersController::class, 'updateAdminPause']);
+            Route::patch('/products/{productId}/admin-pause', [OrdersController::class, 'updateProductAdminPause']);
+        });
+
+        Route::middleware('role:admin')->group(function () {
+
+            Route::prefix('users')->group(function () {
+                Route::get('/', [UsersController::class, 'index']);
+                Route::post('/', [UsersController::class, 'store']);
+            });
+
+            Route::prefix('logs')->group(function () {
+                Route::get('/', [LogsController::class, 'index']);
+                Route::get('/{id}', [LogsController::class, 'show']);
+                Route::post('/', [LogsController::class, 'store']);
+            });
+
+            Route::get('/admin/painel', function (Request $request) {
+                return response()->json([
+                    'ok' => true,
+                    'message' => 'Bem-vindo ao painel de administração!',
+                    'user' => [
+                        'login' => $request->user()->login,
+                        'role' => $request->user()->role,
+                    ],
+                ]);
+            });
+
+        });
+
+    });
+});
