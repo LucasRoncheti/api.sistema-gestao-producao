@@ -1,0 +1,133 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use Illuminate\Http\Request;
+use App\Models\Logs;
+
+use Illuminate\Support\Facades\DB;
+
+use Illuminate\Support\Facades\Auth;
+
+class LogsController extends Controller
+{
+
+    public function index(Request $request)
+    {
+        $perPage = $request->get('per_page', 40);
+
+        $search = trim((string) $request->get('search', ''));
+
+        $logs = DB::table('logs')
+            ->select([
+                'logs.id',
+                'logs.type',
+                'logs.user',
+                'logs.user_id',
+                'logs.message',
+                'logs.created_at',
+            ])
+            ->when($search !== '', function ($q) use ($search) {
+                $like = "%{$search}%";
+                $q->where(function ($qq) use ($like) {
+                    $qq->where('logs.user', 'like', $like)
+                        ->orWhere('logs.message', 'like', $like);
+                });
+            })
+            ->when($request->filled('type'), function ($q) use ($request) {
+                $like = '%' . trim($request->type) . '%';
+                $q->where('logs.type', 'like', $like);
+            })
+            ->orderByDesc('created_at')
+            ->paginate($perPage);
+
+        if (! $logs) {
+            return response()->json([
+                'message' => 'Vouchers não encontrado'
+            ], 404);
+        }
+
+        return response()->json($logs);
+    }
+
+    public function show($id)
+    {
+        $user = Logs::find($id);
+
+        if (! $user) {
+            return response()->json([
+                'message' => 'Voucher não encontrado'
+            ], 404);
+        }
+
+        return response()->json($user);
+    }
+
+
+
+
+    /**
+     * Armazena um novo registro de log no sistema.
+     *
+     * 
+     *  - type: string  [login|criacao|liberacao|validacao|cancelamento]
+     *  - user: string  Nome do usuário que executou a ação
+     *  - user_id: int|null  ID do usuário (opcional)
+     *  - voucher_id: string|null  ID do voucher relacionado (opcional)
+     *  - message: string|null  Mensagem descritiva do log (opcional)
+     *
+     * @return \Illuminate\Http\JsonResponse
+     */
+    public function store(Request $request)
+    {
+
+        $data = $request->validate([
+            'type'       => 'required|in:login,create,update,activate,validate,cancel',
+            'user'       => 'required|string|max:120',
+            'user_id'    => 'nullable|integer',
+            'voucher_id' => 'nullable|string|max:20',
+            'message'    => 'nullable|string|max:500',
+        ]);
+
+
+        $user = Logs::create($data);
+
+        return response()->json($user, 201);
+    }
+
+
+    public function logAction($type,$voucher_id = null, $message = null)
+    {
+
+        $user = Auth::user();
+
+        $request = new \Illuminate\Http\Request([
+            'type'       => $type,
+            'user'       => $user->name ?? 'Desconhecido',
+            'user_id'    => $user->id ?? null,
+            'voucher_id' => $voucher_id ?? '--',
+            'message'    => $message,
+        ]);
+
+        return $this->store($request);
+    }
+    
+    
+    
+
+    public function logActionUser($user_id,$user_name,$type,$voucher_id = null, $message = null)
+    {
+        
+        $request = new \Illuminate\Http\Request([
+            'type'       => $type,
+            'user'       => $user_name ?? 'Desconhecido',
+            'user_id'    => $user_id ?? null,
+            'voucher_id' => $voucher_id ?? '--',
+            'message'    => $message,
+        ]);
+        
+        return $this->store($request);
+    }
+
+}

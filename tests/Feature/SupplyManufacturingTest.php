@@ -1,0 +1,159 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Orders;
+use App\Models\Products;
+use App\Models\StockReservation;
+use App\Models\Supply;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+class SupplyManufacturingTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_admin_configures_recipe_and_manufactures_supply_atomically(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin', 'status' => true]);
+        $top = $this->supply('Tampo de mesa', 1, 'UN');
+        $mdf = $this->supply('Chapa MDF', 10, 'M2');
+        Sanctum::actingAs($admin);
+
+        $this->putJson("/api/v1/stock/supplies/{$top->id}/composition", [
+            'items' => [
+                ['supply_id' => $mdf->id, 'quantity' => 2],
+            ],
+        ])->assertOk()
+            ->assertJsonPath('data.0.component_supply.name', 'Chapa MDF')
+            ->assertJsonPath('data.0.quantity_per_unit', '2.0000');
+
+        $this->postJson("/api/v1/stock/supplies/{$top->id}/manufacture", [
+            'quantity' => 3,
+            'notes' => 'Lote de teste',
+        ])->assertCreated()
+            ->assertJsonPath('data.supply.current_stock', '4.0000');
+
+        $this->assertSame(4.0, (float) $mdf->fresh()->current_stock);
+        $this->assertDatabaseHas('stock_movements', [
+            'item_id' => $mdf->id,
+            'movement_type' => 'manufacturing_input',
+            'quantity' => 6,
+            'previous_stock' => 10,
+            'new_stock' => 4,
+        ]);
+        $this->assertDatabaseHas('stock_movements', [
+            'item_id' => $top->id,
+            'movement_type' => 'manufacturing_output',
+            'quantity' => 3,
+            'previous_stock' => 1,
+            'new_stock' => 4,
+        ]);
+        $this->assertDatabaseCount('supply_production_batches', 1);
+        $this->assertDatabaseCount('stock_movements', 2);
+    }
+
+    public function test_composition_rejects_self_reference_and_indirect_cycles(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin', 'status' => true]);
+        $top = $this->supply('Tampo');
+        $panel = $this->supply('Painel');
+        Sanctum::actingAs($admin);
+
+        $this->putJson("/api/v1/stock/supplies/{$top->id}/composition", [
+            'items' => [['supply_id' => $top->id, 'quantity' => 1]],
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('items');
+
+        $this->putJson("/api/v1/stock/supplies/{$top->id}/composition", [
+            'items' => [['supply_id' => $panel->id, 'quantity' => 1]],
+        ])->assertOk();
+
+        $this->putJson("/api/v1/stock/supplies/{$panel->id}/composition", [
+            'items' => [['supply_id' => $top->id, 'quantity' => 1]],
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('items');
+
+        $this->assertDatabaseMissing('supply_compositions', [
+            'output_supply_id' => $panel->id,
+            'component_supply_id' => $top->id,
+        ]);
+    }
+
+    public function test_manufacturing_respects_active_reservations_and_rolls_back(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin', 'status' => true]);
+        $top = $this->supply('Tampo', 0, 'UN');
+        $mdf = $this->supply('MDF', 10, 'M2');
+        $order = Orders::query()->create([
+            'order_id' => 'RESERVED-1',
+            'client_id' => 1,
+            'order_sequence' => '1',
+            'client_name' => 'Cliente',
+            'order_date' => now(),
+            'order_status' => 'pending',
+        ]);
+        $productionProduct = Products::query()->create([
+            'order_id' => $order->order_id,
+            'product_description' => 'Mesa',
+            'product_status' => 'pending',
+            'external_item_id' => 991122,
+        ]);
+        StockReservation::query()->create([
+            'production_product_id' => $productionProduct->id,
+            'supply_id' => $mdf->id,
+            'quantity' => 8,
+            'status' => 'active',
+            'reserved_by' => $admin->id,
+            'reserved_at' => now(),
+        ]);
+        Sanctum::actingAs($admin);
+
+        $this->putJson("/api/v1/stock/supplies/{$top->id}/composition", [
+            'items' => [['supply_id' => $mdf->id, 'quantity' => 2]],
+        ])->assertOk();
+
+        $this->postJson("/api/v1/stock/supplies/{$top->id}/manufacture", [
+            'quantity' => 2,
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('quantity');
+
+        $this->assertSame(10.0, (float) $mdf->fresh()->current_stock);
+        $this->assertSame(0.0, (float) $top->fresh()->current_stock);
+        $this->assertDatabaseCount('supply_production_batches', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+    }
+
+    public function test_operator_without_stock_responsibility_can_read_but_cannot_change_or_manufacture(): void
+    {
+        $operator = User::factory()->create(['role' => 'operator', 'status' => true]);
+        $top = $this->supply('Tampo');
+        $mdf = $this->supply('MDF', 10, 'M2');
+        Sanctum::actingAs($operator);
+
+        $this->getJson("/api/v1/stock/supplies/{$top->id}/composition")
+            ->assertOk();
+        $this->putJson("/api/v1/stock/supplies/{$top->id}/composition", [
+            'items' => [['supply_id' => $mdf->id, 'quantity' => 1]],
+        ])->assertForbidden();
+        $this->postJson("/api/v1/stock/supplies/{$top->id}/manufacture", [
+            'quantity' => 1,
+        ])->assertForbidden();
+
+        $this->assertDatabaseCount('supply_compositions', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+    }
+
+    private function supply(string $name, float $stock = 0, string $unit = 'UN'): Supply
+    {
+        return Supply::query()->create([
+            'name' => $name,
+            'unit_measure' => $unit,
+            'current_stock' => $stock,
+            'minimum_stock' => 0,
+            'status' => 'active',
+        ]);
+    }
+}
